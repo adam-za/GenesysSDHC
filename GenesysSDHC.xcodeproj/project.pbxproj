@@ -1,0 +1,49 @@
+// !$*UTF8*$!
+{
+  archiveVersion = 1;
+  classes = {};
+  objectVersion = 54;
+  objects = {
+    A10000000000000000000001 = {isa = PBXBuildFile; fileRef = A10000000000000000000002; };
+    A10000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = GenesysSDHC.cpp; sourceTree = "<group>"; };
+    A10000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = GenesysSDHC.hpp; sourceTree = "<group>"; };
+    A10000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = Diagnostics.hpp; sourceTree = "<group>"; };
+    A10000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+    A10000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GenesysSDHC.kext; sourceTree = BUILT_PRODUCTS_DIR; };
+    A10000000000000000000007 = {isa = PBXGroup; children = (A10000000000000000000008, A10000000000000000000009); sourceTree = "<group>"; };
+    A10000000000000000000008 = {isa = PBXGroup; children = (A10000000000000000000002, A10000000000000000000003, A10000000000000000000004, A10000000000000000000005); path = GenesysSDHC; sourceTree = "<group>"; };
+    A10000000000000000000009 = {isa = PBXGroup; children = (A10000000000000000000006); name = Products; sourceTree = "<group>"; };
+    A1000000000000000000000A = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
+    A1000000000000000000000B = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+    A1000000000000000000000C = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+    A1000000000000000000000D = {isa = PBXNativeTarget; buildConfigurationList = A10000000000000000000012; buildPhases = (A1000000000000000000000A, A1000000000000000000000B, A1000000000000000000000C); buildRules = (); dependencies = (); name = GenesysSDHC; productName = GenesysSDHC; productReference = A10000000000000000000006; productType = "com.apple.product-type.kernel-extension"; };
+    A1000000000000000000000E = {isa = PBXProject; attributes = {LastUpgradeCheck = 1600; }; buildConfigurationList = A10000000000000000000011; compatibilityVersion = "Xcode 9.3"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = A10000000000000000000007; productRefGroup = A10000000000000000000009; projectDirPath = ""; projectRoot = ""; targets = (A1000000000000000000000D); };
+    A10000000000000000000011 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000013, A10000000000000000000014); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+    A10000000000000000000012 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000015, A10000000000000000000016); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+    A10000000000000000000013 = {isa = XCBuildConfiguration; buildSettings = {ARCHS = x86_64; SDKROOT = macosx; MACOSX_DEPLOYMENT_TARGET = 12.0; CLANG_CXX_LANGUAGE_STANDARD = "gnu++14"; GCC_ENABLE_CPP_EXCEPTIONS = NO; GCC_ENABLE_CPP_RTTI = NO; GCC_OPTIMIZATION_LEVEL = 0; GCC_PREPROCESSOR_DEFINITIONS = ("DEBUG=1","$(inherited)"); ONLY_ACTIVE_ARCH = NO; }; name = Debug; };
+    A10000000000000000000014 = {isa = XCBuildConfiguration; buildSettings = {ARCHS = x86_64; SDKROOT = macosx; MACOSX_DEPLOYMENT_TARGET = 12.0; CLANG_CXX_LANGUAGE_STANDARD = "gnu++14"; GCC_ENABLE_CPP_EXCEPTIONS = NO; GCC_ENABLE_CPP_RTTI = NO; GCC_OPTIMIZATION_LEVEL = s; ONLY_ACTIVE_ARCH = NO; }; name = Release; };
+    A10000000000000000000015 = {isa = XCBuildConfiguration; buildSettings = {
+      CODE_SIGNING_ALLOWED = NO; CODE_SIGN_STYLE = Manual; PRODUCT_NAME = "$(TARGET_NAME)";
+      PRODUCT_BUNDLE_IDENTIFIER = com.adamza.GenesysSDHC; MODULE_NAME = com.adamza.GenesysSDHC;
+      MODULE_VERSION = 0.7.1; CURRENT_PROJECT_VERSION = "$(MODULE_VERSION)"; MARKETING_VERSION = "$(MODULE_VERSION)";
+      INFOPLIST_FILE = GenesysSDHC/Info.plist; GENERATE_INFOPLIST_FILE = NO; WRAPPER_EXTENSION = kext;
+      KERNEL_EXTENSION_HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/MacKernelSDK/Headers";
+      KERNEL_FRAMEWORK_HEADERS = "$(PROJECT_DIR)/MacKernelSDK/Headers";
+      LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/MacKernelSDK/Library/universal";
+      OTHER_CFLAGS = ("$(inherited)","-fno-builtin","-fno-asynchronous-unwind-tables","-Wno-ossharedptr-misuse");
+      OTHER_LDFLAGS = "-static"; GCC_GENERATE_DEBUGGING_SYMBOLS = YES; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+    }; name = Debug; };
+    A10000000000000000000016 = {isa = XCBuildConfiguration; buildSettings = {
+      CODE_SIGNING_ALLOWED = NO; CODE_SIGN_STYLE = Manual; PRODUCT_NAME = "$(TARGET_NAME)";
+      PRODUCT_BUNDLE_IDENTIFIER = com.adamza.GenesysSDHC; MODULE_NAME = com.adamza.GenesysSDHC;
+      MODULE_VERSION = 0.7.1; CURRENT_PROJECT_VERSION = "$(MODULE_VERSION)"; MARKETING_VERSION = "$(MODULE_VERSION)";
+      INFOPLIST_FILE = GenesysSDHC/Info.plist; GENERATE_INFOPLIST_FILE = NO; WRAPPER_EXTENSION = kext;
+      KERNEL_EXTENSION_HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/MacKernelSDK/Headers";
+      KERNEL_FRAMEWORK_HEADERS = "$(PROJECT_DIR)/MacKernelSDK/Headers";
+      LIBRARY_SEARCH_PATHS = "$(PROJECT_DIR)/MacKernelSDK/Library/universal";
+      OTHER_CFLAGS = ("$(inherited)","-fno-builtin","-fno-asynchronous-unwind-tables","-Wno-ossharedptr-misuse");
+      OTHER_LDFLAGS = "-static"; GCC_GENERATE_DEBUGGING_SYMBOLS = YES; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+    }; name = Release; };
+  };
+  rootObject = A1000000000000000000000E;
+}

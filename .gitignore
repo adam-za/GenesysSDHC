@@ -1,0 +1,18 @@
+# Local development dependencies (not published to GitHub)
+/resources/
+/MacKernelSDK/
+/DEVELOPMENT-LOG.md
+
+# Xcode and compiler output
+**/build/
+**/DerivedData/
+**/xcuserdata/
+*.xcuserstate
+*.dSYM/
+*.kext/
+*.zip
+
+# Local logs, diagnostics and macOS metadata
+.DS_Store
+*.log
+/diagnostics/
