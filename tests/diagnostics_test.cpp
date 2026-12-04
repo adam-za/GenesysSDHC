@@ -8,7 +8,8 @@ static_assert(SDIdentification::validReadRange(0, 32, 1024, 16384), "bounded rea
 static_assert(!SDIdentification::validReadRange(1023, 2, 1024, 1024), "end overrun");
 static_assert(SDIdentification::validReadRange(0, 128, 1024, 65536), "larger transfer");
 static_assert(SDIdentification::validReadRange(0, 512, 1024, 262144), "256 KiB transfer");
-static_assert(!SDIdentification::validReadRange(0, 513, 1024, 262656), "request cap");
+static_assert(SDIdentification::validReadRange(0, 2048, 4096, 1048576), "1 MiB ADMA request");
+static_assert(!SDIdentification::validReadRange(0, 2049, 4096, 1049088), "request cap");
 static_assert(!SDIdentification::validReadRange(0, 2, 1024, 512), "short buffer");
 static_assert(!SDIdentification::validReadRange(UINT64_MAX, 1, 1024, 512), "overflow guard");
 static_assert(SDIdentification::sameCard({{1,2,3,4}}, {{1,2,3,4}}), "same CID");
@@ -25,6 +26,39 @@ static_assert(SDIdentification::sdmaWindowBlocks(0x100001, 262144) == 0, "unalig
 static_assert(SDIdentification::sdmaWindowBlocks(0x100000, 65536) == 128, "smaller allocation fallback");
 constexpr uint8_t switchStatus[64] = {0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,1};
 static_assert(SDIdentification::highSpeedSupported(switchStatus) && SDIdentification::highSpeedSelected(switchStatus), "SD high speed supported and selected");
+static_assert(SDIdentification::vendorClockReadable(1, 0x8244, 0), "confirmed vendor clock access");
+static_assert(!SDIdentification::vendorClockReadable(0, 0x8244, 0), "closed or inaccessible write gate");
+static_assert(!SDIdentification::vendorClockReadable(1, 0, 0), "zeroed clock bank is ambiguous");
+static_assert(!SDIdentification::vendorClockReadable(1, 0xffffffffU, 0), "inaccessible PLL");
+static_assert(!SDIdentification::vendorClockReadable(0xffffffffU, 1, 1), "inaccessible gate");
+constexpr uint8_t uhsStatus[64] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0x1c};
+static_assert(SDIdentification::selectUHSSpeed(7, uhsStatus, 2) == 3, "prefer SDR104");
+static_assert(SDIdentification::selectUHSSpeed(7, uhsStatus, 1) == 2, "SDR50 fallback");
+static_assert(SDIdentification::selectUHSSpeed(4, uhsStatus, 2) == 0, "skip broken DDR50");
+using SDIdentification::AttemptResult;
+using SDIdentification::TimingAttempt;
+using SDIdentification::nextTimingAttempt;
+static_assert(nextTimingAttempt(TimingAttempt::BestUHS, AttemptResult::RetrySDR50) == TimingAttempt::SDR50,
+              "SDR104 failure can retry SDR50");
+static_assert(nextTimingAttempt(TimingAttempt::BestUHS, AttemptResult::RetryConventional) == TimingAttempt::Conventional,
+              "failed voltage switch goes straight to conventional timing");
+static_assert(nextTimingAttempt(TimingAttempt::SDR50, AttemptResult::PreflightFailed) == TimingAttempt::Conventional,
+              "failed SDR50 preflight still reaches conventional timing");
+static_assert(nextTimingAttempt(TimingAttempt::SDR50, AttemptResult::RetryConventional) == TimingAttempt::Conventional,
+              "failed SDR50 negotiation reaches conventional timing");
+static_assert(nextTimingAttempt(TimingAttempt::SDR50, AttemptResult::Finished) == TimingAttempt::Done,
+              "successful SDR50 or unconfirmed cleanup stops the retry chain");
+static_assert(nextTimingAttempt(TimingAttempt::Conventional, AttemptResult::PreflightFailed) == TimingAttempt::Done,
+              "conventional fallback cannot restart UHS negotiation");
+static_assert(SDIdentification::admaDescriptorCount(1048576) == 16, "1 MiB descriptor count");
+static_assert(!SDIdentification::validADMAWindow(0xfffff000, 8192), "DMA address overflow");
+constexpr bool testADMA() {
+    SDIdentification::ADMA32Descriptor table[SDIdentification::ADMAMaxDescriptors] = {};
+    return SDIdentification::makeADMA32(0x100000, 65536 + 512, table, SDIdentification::ADMAMaxDescriptors) &&
+        table[0].attributes == 0x21 && table[0].length == 0 && table[0].address == 0x100000 &&
+        table[1].attributes == 0x23 && table[1].length == 512 && table[1].address == 0x110000 && table[2].attributes == 0;
+}
+static_assert(testADMA(), "ADMA descriptor lengths, bounds and termination");
 
 static_assert(SDIdentification::clockDivider(50000000, 400000) == 0x3f00, "50 MHz identification divisor");
 static_assert(SDIdentification::clockFrequency(50000000, SDIdentification::clockDivider(50000000, 50000000)) == 50000000, "50 MHz high speed clock");

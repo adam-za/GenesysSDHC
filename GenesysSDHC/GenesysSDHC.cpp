@@ -45,23 +45,60 @@ bool GenesysSDHC::start(IOService *provider) {
     IOLog("GenesysSDHC: %s attached\n", controllerModel());
     captureDiagnostics(pci);
     int identify = 0;
-    const bool requestedWrite = PE_parse_boot_argn("-genesyswrite", &identify, sizeof(identify));
-    const bool forceReadOnly = PE_parse_boot_argn("-genesysreadonly", &identify, sizeof(identify));
-    const bool permitExperimental = PE_parse_boot_argn("-genesysexperimental", &identify, sizeof(identify));
-    _allowWrites = GenesysDiagnostics::writesAllowed(_deviceID, permitExperimental, requestedWrite, forceReadOnly);
-    const bool readOnly = (requestedWrite || forceReadOnly) && (!_experimental || permitExperimental);
+    bool forceReadOnly = PE_parse_boot_argn("-greadonly", &identify, sizeof(identify));
+    bool permitUntested = PE_parse_boot_argn("-guntested", &identify, sizeof(identify));
+    const bool experimentalFeatures = PE_parse_boot_argn("-gexperimental", &identify, sizeof(identify));
+    bool diagnosticsOnly = false, identificationOnly = false;
+    _dmaRequested = _admaRequested = _uhsRequested = _highSpeedRequested = experimentalFeatures;
+    _lifecycle = true;
+#if DEBUG
+    // Detailed controls are deliberately compiled out of RELEASE builds.
+    auto arg = [&identify](const char *name) { return PE_parse_boot_argn(name, &identify, sizeof(identify)); };
+    forceReadOnly = forceReadOnly || arg("-genesysreadonly");
+    permitUntested = permitUntested || arg("-genesysexperimental");
+    diagnosticsOnly = arg("-genesysdiagnostics");
+    identificationOnly = arg("-genesysidentify");
+    _fastRequested = !arg("-genesyslegacy");
+    _wideRequested = !arg("-genesys1bit");
+    _multiRequested = !arg("-genesyssingle");
+    _dmaRequested = (_dmaRequested || arg("-genesysdma") || arg("-genesysadma")) && !arg("-genesysnodma");
+    _lifecycle = !arg("-genesysnolifecycle");
+    _highSpeedRequested = (_highSpeedRequested || arg("-genesyshighspeed")) && !arg("-genesysnohs");
+    _uhsRequested = (_uhsRequested || arg("-genesysuhs")) && !arg("-genesysnouhs");
+    _admaRequested = (_admaRequested || arg("-genesysadma")) && !arg("-genesysnoadma");
+    if (!_fastRequested) { _highSpeedRequested = false; _uhsRequested = false; }
+#endif
+    _admaRequested = _admaRequested && _dmaRequested && _multiRequested;
+    _uhsRequested = _uhsRequested && _wideRequested;
+    const bool storageEnabled = (!_experimental || permitUntested) && !diagnosticsOnly && !identificationOnly;
+    _allowWrites = GenesysDiagnostics::writesAllowed(_deviceID, permitUntested, true, forceReadOnly);
     _controller = pci;
-    if (readOnly) {
+    if (storageEnabled) {
         _readLock = IOLockAlloc();
         if (!_readLock) { super::stop(provider); return false; }
-        _transferBuffer = static_cast<uint8_t *>(IOMalloc(SDIdentification::MaxBlocksPerTransfer * 512));
-        _verifyBuffer = static_cast<uint8_t *>(IOMalloc(SDIdentification::MaxBlocksPerTransfer * 512));
-        _lifecycle = PE_parse_boot_argn("-genesyslifecycle", &identify, sizeof(identify));
-        if (PE_parse_boot_argn("-genesysdma", &identify, sizeof(identify))) setupDMA();
+        if (_admaRequested) _scratchBlocks = SDIdentification::MaxADMABlocks;
+        _transferBuffer = static_cast<uint8_t *>(IOMalloc(_scratchBlocks * 512));
+        _verifyBuffer = static_cast<uint8_t *>(IOMalloc(_scratchBlocks * 512));
+        if ((!_transferBuffer || !_verifyBuffer) && _admaRequested) {
+            if (_transferBuffer) IOFree(_transferBuffer, _scratchBlocks * 512);
+            if (_verifyBuffer) IOFree(_verifyBuffer, _scratchBlocks * 512);
+            _scratchBlocks = SDIdentification::MaxBlocksPerTransfer;
+            _transferBuffer = static_cast<uint8_t *>(IOMalloc(_scratchBlocks * 512));
+            _verifyBuffer = static_cast<uint8_t *>(IOMalloc(_scratchBlocks * 512));
+        }
+        setProperty("GenesysSDHCDMAStatus", "PIOFallback");
+        if (_admaRequested) setupADMA();
+        if (_dmaRequested && _multiRequested) setupDMA();
     }
-    if (readOnly || ((!_experimental || permitExperimental) && PE_parse_boot_argn("-genesysidentify", &identify, sizeof(identify)))) {
-        setProperty("GenesysSDHCMode", _allowWrites ? "ExperimentalWriteRequested" : readOnly ? "ReadOnly" : "IdentificationOnly");
-        identifyCard(pci, readOnly);
+    if (storageEnabled) {
+        setProperty("GenesysSDHCMode", _allowWrites ? "ReadWrite" : "ReadOnly");
+        identifyCard(pci, true);
+    } else {
+        _lifecycle = false;
+        if (identificationOnly && !diagnosticsOnly && (!_experimental || permitUntested)) {
+            setProperty("GenesysSDHCMode", "IdentificationOnly");
+            identifyCard(pci, false);
+        }
     }
     if (_lifecycle) {
         _lifecycleLock = IOLockAlloc();
@@ -189,19 +226,42 @@ void GenesysSDHC::stop(IOService *provider) {
 }
 
 void GenesysSDHC::free() {
+    if (_admaCommand) { _admaCommand->clearMemoryDescriptor(); _admaCommand->release(); }
+    if (_admaTable) _admaTable->release();
     if (_dmaCommand) { _dmaCommand->clearMemoryDescriptor(); _dmaCommand->release(); }
     if (_dmaBuffer) _dmaBuffer->release();
-    if (_transferBuffer) IOFree(_transferBuffer, SDIdentification::MaxBlocksPerTransfer * 512);
-    if (_verifyBuffer) IOFree(_verifyBuffer, SDIdentification::MaxBlocksPerTransfer * 512);
+    if (_transferBuffer) IOFree(_transferBuffer, _scratchBlocks * 512);
+    if (_verifyBuffer) IOFree(_verifyBuffer, _scratchBlocks * 512);
     if (_readLock) IOLockFree(_readLock);
     if (_lifecycleLock) IOLockFree(_lifecycleLock);
     super::free();
 }
 
 namespace {
-// Standard SDHCI command interface with bounded polling and no vendor writes.
+// Standard SDHCI command interface. GL9750-specific UHS configuration is
+// confined to the opt-in path and restored with card clock and power off.
 class IdentificationHost {
     volatile void *regs;
+    static constexpr uint16_t HostVersion4Mode = 0x1000;
+    static constexpr uint32_t PLLClockFields = 0x9f00f3ffU;
+    static constexpr uint32_t PLLTuningFields = 0x00f00000U;
+
+    // The Linux GL9750 ops extract subword values from aligned MMIO reads.
+    uint16_t gl9750Read16(unsigned offset) const {
+        return static_cast<uint16_t>(r32(offset & ~3U) >> ((offset & 2U) * 8));
+    }
+
+    bool waitForInternalClock() const {
+        const auto deadline = deadlineMS(150);
+        for (unsigned i = 0; mach_absolute_time() < deadline; ++i) {
+            const auto clock = gl9750Read16(0x2c);
+            if (clock == 0xffff || !present() || (r32(0x30) & 0xc0)) return false;
+            if (clock & 2) return true;
+            pollDelay(i);
+        }
+        return false;
+    }
+
 public:
     uint32_t lastInterrupt = 0;
     uint8_t lastCommand = 0;
@@ -299,12 +359,13 @@ public:
         return false;
     }
     // CMD6 transfers a 64-byte switch-function status block, not a sector.
-    bool switchFunction(bool select, uint8_t *status) {
+    bool switchFunction(bool select, uint8_t *status, uint8_t function = 1) {
+        if (function > 4 && (select || function != 0xf)) return false;
         if (!unchanged()) return false;
         const auto deadline = deadlineMS(1000);
         w32(0x30, 0xffff0023U);
         w16(0x04, 64); w16(0x06, 1); w16(0x0c, 0x10);
-        if (!command(6, select ? 0x80fffff1U : 0x00fffff1U, 0x3a) || (r32(0x10) & 0xffffe008U)) return false;
+        if (!command(6, (select ? 0x80fffff0U : 0x00fffff0U) | function, 0x3a) || (r32(0x10) & 0xffffe008U)) return false;
         bool ready = false;
         for (unsigned i = 0; i < 250; ++i) {
             if (mach_absolute_time() >= deadline || !unchanged() || (r32(0x30) & 0xffff8000U)) return false;
@@ -323,6 +384,195 @@ public:
             pollDelay(i);
         }
         return false;
+    }
+    bool switchVoltage18() {
+        if (!command(11, 0, 0x1a) || (r32(0x10) & 0xffffe008U)) return false;
+        bool low = false;
+        for (unsigned i = 0; i < 100; ++i) {
+            if (!present()) return false;
+            if (!(r32(0x24) & 0x00f00000U)) { low = true; break; }
+            IODelay(100);
+        }
+        if (!low) return false;
+        const auto clock = r16(0x2c);
+        w16(0x2c, clock & ~4U);
+        w16(0x3e, r16(0x3e) | 8);
+        // Genesys voltage stabilization requires a longer delay than base SDHCI.
+        IOSleep(100);
+        if (!present() || !(r16(0x3e) & 8)) return false;
+        w16(0x2c, clock);
+        IOSleep(2);
+        return present() && (r32(0x24) & 0x00f00000U) == 0x00f00000U;
+    }
+    bool saveGL9750(uint32_t *saved) {
+        const auto gate = r32(0x800);
+        if (gate == 0xffffffffU) return false;
+        w32(0x800, gate | 1);
+        const auto open = r32(0x800);
+        const unsigned offsets[] = {0x864,0x86c,0x860,0x874,0x878,0x540,0x544,0x510};
+        bool valid = true;
+        for (unsigned i = 0; i < 8; ++i) {
+            saved[i] = r32(offsets[i]);
+            if (saved[i] == 0xffffffffU) valid = false;
+        }
+        w32(0x800, gate);
+        return valid && SDIdentification::vendorClockReadable(open, saved[0], saved[1]) && r32(0x800) == gate;
+    }
+    bool restoreGL9750(const uint32_t *saved) {
+        // Vendor registers may be inaccessible with the internal clock gated.
+        // Enable the internal clock only; the SD output and card power stay off.
+        if (gl9750Read16(0x2c) == 0xffff || (gl9750Read16(0x2c) & 4) || (r8(0x29) & 1)) return false;
+        w16(0x2c, 1);
+        bool stable = false;
+        for (unsigned i = 0; i < 100; ++i) {
+            const auto clock = gl9750Read16(0x2c);
+            if (clock == 0xffff) break;
+            if (clock & 2) { stable = true; break; }
+            IOSleep(1);
+        }
+        const auto gate = r32(0x800);
+        if (!stable || gate == 0xffffffffU) { w16(0x2c, 0); return false; }
+        w32(0x800, gate | 1);
+        if ((r32(0x800) & 1) == 0 || r32(0x800) == 0xffffffffU) {
+            w32(0x800, gate); w16(0x2c, 0); return false;
+        }
+        w32(0x86c, saved[1]); w32(0x864, saved[0]); w32(0x860, saved[2]);
+        w32(0x874, saved[3]); w32(0x878, saved[4]);
+        w32(0x540, saved[5] | 16); w32(0x544, saved[6]); w32(0x540, saved[5]);
+        w32(0x510, saved[7]);
+        const auto restoredPLL = r32(0x864);
+        const auto restoredSSC = r32(0x86c);
+        w32(0x800, gate);
+        const bool gateRestored = r32(0x800) == gate;
+        w16(0x2c, 0);
+        constexpr uint32_t pllMask = PLLClockFields | PLLTuningFields;
+        return gateRestored && restoredPLL != 0xffffffffU && (restoredPLL & pllMask) == (saved[0] & pllMask) &&
+            restoredSSC != 0xffffffffU && (restoredSSC >> 16) == (saved[1] >> 16);
+    }
+    bool configureGL9750DMA() {
+        const auto gate = r32(0x800);
+        if (gate == 0xffffffffU) return false;
+        w32(0x800, gate | 1);
+        if ((r32(0x800) & 1) == 0 || r32(0x800) == 0xffffffffU) { w32(0x800, gate); return false; }
+        const auto burst = r32(0x510);
+        if (burst == 0xffffffffU) { w32(0x800, gate); return false; }
+        w32(0x510, burst & ~(3U << 16));
+        const auto verified = r32(0x510);
+        w32(0x800, gate);
+        return verified != 0xffffffffU && !(verified & (3U << 16)) && r32(0x800) == gate;
+    }
+    // Returns the failing step, or nullptr once the card clock is enabled.
+    const char *configureGL9750Clock(uint8_t mode, bool &vendorModified, uint16_t divisor = 0) {
+        vendorModified = false;
+        if (!unchanged() || (r32(0x24) & 3)) return "HostClockPreconditionFailed";
+        const auto gate = r32(0x800);
+        const auto version = gl9750Read16(0xfe);
+        if (gate == 0xffffffffU || version == 0xffff) return "ClockRegisterReadFailed";
+
+        // Stop the card's clock, but retain the internal register clock to
+        // access the vendor bank. Verify its write gate before touching PLL.
+        w16(0x2c, gl9750Read16(0x2c) & ~4U);
+        w32(0x800, gate | 1);
+        const auto pll = r32(0x864), ssc = r32(0x86c), misc = r32(0x878);
+        if (!SDIdentification::vendorClockReadable(r32(0x800), pll, ssc) || misc == 0xffffffffU) {
+            w32(0x800, gate); return "VendorGateUnavailable";
+        }
+        vendorModified = true;
+        w32(0x864, pll & ~0x80008000U);
+        w32(0x800, gate);
+
+        // Linux enables v4 mode on the GL9750. For SDHCI 4.10 and later
+        // that mode requires an additional standard PLL clock enable step.
+        const bool useV4 = (version & 0xff) >= 4;
+        const uint16_t timing = (mode ? mode | 8U : 0) | (useV4 ? HostVersion4Mode : 0);
+        w8(0x28, static_cast<uint8_t>(r32(0x28)) | 4);
+        w16(0x3e, (gl9750Read16(0x3e) & ~(0x20cfU | HostVersion4Mode)) | timing);
+        if (!(r32(0x28) & 4) || (gl9750Read16(0x3e) & (HostVersion4Mode | 0xfU)) != timing)
+            return "HostTimingReadbackFailed";
+
+        // Use the GL9750's Linux divider and SSC settings for 205, 100 and 50 MHz.
+        const bool sdr104 = mode == 3;
+        const uint32_t sscEnable = (misc & (1U << 26)) ? 0 : (1U << 31);
+        const uint32_t sscStep = (sdr104 ? 0xfU : 0xeU) << 24;
+        const uint32_t sscValue = (ssc & 0xffffU) | (sdr104 ? 0x5a1d0000U : 0x51ec0000U);
+        const uint32_t pllValue = (pll & ~PLLClockFields) | sscEnable | sscStep | 0x8000U |
+            (sdr104 ? 0x0246U : mode == 2 ? 0x1244U : 0x3244U);
+        w32(0x800, gate | 1);
+        if ((r32(0x800) & 1) == 0 || r32(0x800) == 0xffffffffU) { w32(0x800, gate); return "VendorGateUnavailable"; }
+        w32(0x86c, sscValue);
+        w32(0x864, pllValue);
+        IOSleep(2);
+        const bool pllVerified = (r32(0x864) & PLLClockFields) == (pllValue & PLLClockFields) &&
+            (r32(0x86c) >> 16) == (sscValue >> 16);
+        w32(0x800, gate);
+        if (!pllVerified || r32(0x800) != gate) return "VendorPLLReadbackFailed";
+
+        w16(0x2c, 0);
+        uint16_t clock = divisor | 1; // Internal Clock Enable.
+        w16(0x2c, clock);
+        if (!waitForInternalClock()) return "InternalClockUnstable";
+        if (useV4) {
+            clock |= 8; // PLL Enable.
+            w16(0x2c, clock);
+            if (!waitForInternalClock()) return "PLLClockUnstable";
+        }
+        w16(0x2c, clock | 4); // SD Clock Enable.
+        const auto enabled = gl9750Read16(0x2c);
+        return enabled != 0xffff && (enabled & 0xffcfU) == (clock | 6) && unchanged() ?
+            nullptr : "CardClockEnableFailed";
+    }
+    bool tuneGL9750() {
+        if (!unchanged() || !(r16(0x3e) & 8)) return false;
+        const auto gate = r32(0x800);
+        if (gate == 0xffffffffU) return false;
+        // Read-modify-write only the GL9750 tuning fields; retain other bits.
+        w32(0x800, gate | 1);
+        if (!SDIdentification::vendorClockReadable(r32(0x800), r32(0x864), r32(0x86c))) {
+            w32(0x800, gate); return false;
+        }
+        w32(0x510, r32(0x510) & ~(3U << 16));
+        w32(0x860, (r32(0x860) & ~0xff000fffU) | 0x8c000fffU);
+        w32(0x874, r32(0x874) | 0xc0);
+        w32(0x864, (r32(0x864) & ~0x00f00000U) | 0x00800000U);
+        const uint32_t misc = (r32(0x878) & ~0x7cU) | 0x50U;
+        w32(0x878, misc);
+        const uint32_t control = (r32(0x540) & ~0x00190010U) | 0x00110000U;
+        w32(0x540, control | 16); w32(0x544, (r32(0x544) & ~7U) | 1); w32(0x540, control);
+        w32(0x800, gate);
+        const auto savedInterrupts = r32(0x34);
+        w32(0x34, savedInterrupts | 0x20);
+        bool tuned = false;
+        const auto tuningDeadline = deadlineMS(1200);
+        for (unsigned phase = 0; phase < 2 && !tuned && mach_absolute_time() < tuningDeadline; ++phase) {
+            if (!unchanged()) break;
+            w32(0x800, gate | 1); w32(0x878, misc | (phase ? 8U : 0U)); w32(0x800, gate);
+            w16(0x3e, (r16(0x3e) & ~0x80U) | 0x40);
+            for (unsigned attempt = 0; attempt < 40 && mach_absolute_time() < tuningDeadline; ++attempt) {
+                if (!unchanged() || (r32(0x24) & 3)) break;
+                w32(0x30, 0xffff003bU);
+                w16(0x04, 64); w16(0x06, 1); w16(0x0c, 0x10);
+                lastCommand = 19;
+                lastInterrupt = 0;
+                w32(0x08, 0); w16(0x0e, (19U << 8) | 0x3a);
+                bool ready = false;
+                const auto deadline = deadlineMS(50);
+                for (unsigned poll = 0; poll < 100 && mach_absolute_time() < deadline; ++poll) {
+                    const auto irq = r32(0x30);
+                    lastInterrupt = irq;
+                    if (!unchanged() || (irq & 0xffff8000U)) break;
+                    if (irq & 0x20) { ready = true; break; }
+                    pollDelay(poll);
+                }
+                if (!ready) break;
+                w32(0x30, 0x20);
+                const auto timing = r16(0x3e);
+                if (!(timing & 0x40)) { tuned = (timing & 0x80) != 0; break; }
+            }
+            if (!tuned) { w16(0x3e, r16(0x3e) & ~0xc0U); resetLines(6); }
+        }
+        w32(0x30, 0x1000); // clear retune event only
+        w32(0x34, savedInterrupts);
+        return tuned;
     }
     bool writeSector(uint32_t lba, const uint8_t *bytes, uint32_t rca) {
         if (!unchanged() || !(r32(0x24) & (1U << 19))) return false;
@@ -415,26 +665,37 @@ public:
         }
         return true;
     }
-    bool transferSDMA(uint32_t lba, uint16_t count, uint32_t address, bool write, uint32_t rca) {
-        if (!count || !SDIdentification::validSDMAWindow(address, uint64_t(count) * 512) || !unchanged() ||
+    bool transferSDMA(uint32_t lba, uint16_t count, uint32_t address, bool write, uint32_t rca, uint32_t table = 0) {
+        if (!count || !(table ? SDIdentification::validADMAWindow(address, uint64_t(count) * 512) :
+            SDIdentification::validSDMAWindow(address, uint64_t(count) * 512)) || !unchanged() ||
             (write && !(r32(0x24) & (1U << 19)))) return false;
-        const auto deadline = deadlineMS(2000);
-        w8(0x28, r8(0x28) & ~0x18U); // standard SDMA selection
+        const auto deadline = deadlineMS(write ? 5000 : 3000);
+        w8(0x28, (r8(0x28) & ~0x18U) | (table ? 0x10 : 0));
         w32(0x30, 0xffff003bU);
-        w32(0x00, address);
-        w16(0x04, 0x7200); // 512 KiB SDMA boundary, 512-byte blocks
+        // In SDHCI v4 mode, SDMA uses the same system address register as ADMA.
+        if (table) w32(0x58, table);
+        else w32((r16(0x3e) & HostVersion4Mode) ? 0x58 : 0x00, address);
+        w16(0x04, table ? 512 : 0x7200); // SDMA uses a 512 KiB boundary
         w16(0x06, count);
         w16(0x0c, (count > 1 ? 0x27 : 0x03) | (write ? 0 : 0x10));
         if (!command(write ? (count > 1 ? 25 : 24) : (count > 1 ? 18 : 17), lba, 0x3a) ||
             (r32(0x10) & 0xffffe008U)) return false;
-        for (unsigned i = 0; i < 2000; ++i) {
+        for (unsigned i = 0; i < 5000; ++i) {
             if (mach_absolute_time() >= deadline || !unchanged()) return false;
             const auto irq = r32(0x30);
             if (irq & 0xffff8000U) return false;
             if (irq & 2) {
                 w32(0x30, 2 | (irq & 8));
-                return command(13, rca, 0x1a) && (r32(0x10) & 0xffffe108U) == 0x100 &&
-                       ((r32(0x10) >> 9) & 0xf) == 4;
+                // Some cards remain busy programming after transfer completion.
+                for (unsigned retry = 0; retry < 100 && mach_absolute_time() < deadline; ++retry) {
+                    if (!command(13, rca, 0x1a)) return false;
+                    const auto response = r32(0x10);
+                    if (response & 0xffffe008U) return false;
+                    if ((response & 0x100) && ((response >> 9) & 0xf) == 4) return true;
+                    if (!write || ((response >> 9) & 0xf) != 7) return false;
+                    IOSleep(1);
+                }
+                return false;
             }
             if (irq & 8) return false; // the validated buffer cannot cross a boundary
             // Keep short completions off the scheduler; longer card busy periods sleep.
@@ -446,9 +707,9 @@ public:
 }
 
 void GenesysSDHC::setupDMA() {
-    setProperty("GenesysSDHCDMAStatus", "PIOFallback");
-    const UInt64 candidates[] = {SDIdentification::MaxBlocksPerTransfer, SDIdentification::MaxPIOBlocks};
+    const UInt64 candidates[] = {SDIdentification::MaxADMABlocks, SDIdentification::MaxBlocksPerTransfer, SDIdentification::MaxPIOBlocks};
     for (auto blocks : candidates) {
+        if (blocks > _scratchBlocks || (blocks > SDIdentification::MaxBlocksPerTransfer && !_admaAddress)) continue;
         const UInt64 size = blocks * 512;
         _dmaBuffer = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 4096);
         if (!_dmaBuffer) continue;
@@ -458,8 +719,11 @@ void GenesysSDHC::setupDMA() {
             UInt64 offset = 0; UInt32 segments = 1;
             if (_dmaCommand->gen64IOVMSegments(&offset, &segment, &segments) == kIOReturnSuccess && segments == 1) {
                 const auto available = SDIdentification::sdmaWindowBlocks(segment.fIOVMAddr, segment.fLength < size ? segment.fLength : size);
-                if (available >= SDIdentification::MaxPIOBlocks) {
-                    _dmaBlocks = static_cast<UInt16>(available);
+                const auto adma = _admaAddress && segment.fLength >= size && SDIdentification::validADMAWindow(segment.fIOVMAddr, size) ? blocks : 0;
+                if (available >= SDIdentification::MaxPIOBlocks || adma) {
+                    _sdmaBlocks = static_cast<UInt16>(available >= SDIdentification::MaxPIOBlocks ? available : 0);
+                    _admaBlocks = static_cast<UInt16>(adma);
+                    _dmaBlocks = _sdmaBlocks;
                     _dmaAddress = static_cast<UInt32>(segment.fIOVMAddr);
                     setProperty("GenesysSDHCDMAMaxBlocks", _dmaBlocks, 16);
                     setProperty("GenesysSDHCDMAStatus", "BufferReady");
@@ -472,12 +736,38 @@ void GenesysSDHC::setupDMA() {
     }
 }
 
+void GenesysSDHC::setupADMA() {
+    constexpr UInt64 size = sizeof(SDIdentification::ADMA32Descriptor) * SDIdentification::ADMAMaxDescriptors;
+    _admaTable = IOBufferMemoryDescriptor::withOptions(kIODirectionOut | kIOMemoryPhysicallyContiguous, size, 4096);
+    if (!_admaTable) return;
+    _admaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, size, IODMACommand::kMapped, size, 4);
+    if (!_admaCommand || _admaCommand->setMemoryDescriptor(_admaTable) != kIOReturnSuccess) return;
+    IODMACommand::Segment64 segment{};
+    UInt64 offset = 0; UInt32 segments = 1;
+    if (_admaCommand->gen64IOVMSegments(&offset, &segment, &segments) != kIOReturnSuccess || segments != 1 ||
+        segment.fLength < size || !SDIdentification::validADMAWindow(segment.fIOVMAddr, size)) return;
+    _admaAddress = static_cast<UInt32>(segment.fIOVMAddr);
+}
+
 static bool pciReady(IOPCIDevice *pci);
 
 bool GenesysSDHC::transferDMA(IOPCIDevice *pci, volatile void *registers, UInt32 block, UInt16 count, uint8_t *bytes, bool write, UInt32 rca, const uint8_t *expected) {
-    if (!_dmaAddress || !pci || !bytes || !count || count > _dmaBlocks) return false;
+    if (!_dmaAddress || !pci || !bytes || !count || !_dmaBlocks || count > _scratchBlocks) return false;
+    if (count > _dmaBlocks) {
+        const auto deadline = IdentificationHost::deadlineMS(5000);
+        for (UInt16 done = 0; done < count;) {
+            if (mach_absolute_time() >= deadline) return false;
+            const UInt16 remaining = count - done;
+            const UInt16 chunk = remaining > _dmaBlocks ? _dmaBlocks : remaining;
+            if (!transferDMA(pci, registers, block + done, chunk, bytes + done * 512, write, rca,
+                expected ? expected + done * 512 : nullptr)) return false;
+            done += chunk;
+        }
+        return true;
+    }
     IdentificationHost host(registers);
-    if (!pciReady(pci) || !host.unchanged() || !(host.r32(0x40) & (1U << 22))) return false;
+    if (!pciReady(pci) || !host.unchanged() || (host.r32(0x24) & 3) ||
+        !(host.r32(0x40) & (_admaEnabled ? (1U << 19) : (1U << 22)))) return false;
     const size_t size = count * 512;
     auto *bounce = _dmaBuffer->getBytesNoCopy();
     if (!bounce) return false;
@@ -489,13 +779,28 @@ bool GenesysSDHC::transferDMA(IOPCIDevice *pci, volatile void *registers, UInt32
         for (size_t i = 0; i < size; ++i) target[i] = static_cast<uint8_t>(~expected[i]);
     } else memset(bounce, 0, size);
     if (_dmaCommand->synchronize(kIODirectionOut) != kIOReturnSuccess) return false;
+    if (_admaEnabled) {
+        if (!_admaAddress || !_admaTable || !_admaCommand ||
+            !SDIdentification::makeADMA32(_dmaAddress, size, static_cast<SDIdentification::ADMA32Descriptor *>(_admaTable->getBytesNoCopy()), SDIdentification::ADMAMaxDescriptors) ||
+            _admaCommand->synchronize(kIODirectionOut) != kIOReturnSuccess) return false;
+    }
     pci->setBusMasterEnable(true);
     bool ok = pciReady(pci) && (pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) &&
-        host.transferSDMA(block, count, _dmaAddress, write, rca);
+        host.transferSDMA(block, count, _dmaAddress, write, rca, _admaEnabled ? _admaAddress : 0);
     // Stop the DMA engine before exposing the buffer or allowing another transfer.
     pci->setBusMasterEnable(false);
     if (pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) ok = false;
-    if (!ok && pciReady(pci)) host.resetLines(6);
+    if (!ok) {
+        // Require a confirmed idle controller before any retry.
+        const bool recovered = pciReady(pci) &&
+            !(pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) &&
+            host.resetLines(6) && pciReady(pci) && !(host.r32(0x24) & 3) &&
+            (_deviceID != GenesysDiagnostics::Device || host.configureGL9750DMA());
+        if (!recovered) {
+            __atomic_store_n(&_dmaRecoveryFailed, true, __ATOMIC_RELEASE);
+            setProperty("GenesysSDHCDMAStatus", "RecoveryFailed");
+        }
+    }
     if (ok && !write) {
         ok = _dmaCommand->synchronize(kIODirectionIn) == kIOReturnSuccess;
         if (ok) memcpy(bytes, bounce, size);
@@ -547,7 +852,7 @@ public:
     }
     char *getVendorString() APPLE_KEXT_OVERRIDE { return const_cast<char *>("Genesys Logic"); }
     char *getProductString() APPLE_KEXT_OVERRIDE { return const_cast<char *>("SD Card"); }
-    char *getRevisionString() APPLE_KEXT_OVERRIDE { return const_cast<char *>("0.7.1"); }
+    char *getRevisionString() APPLE_KEXT_OVERRIDE { return const_cast<char *>("0.8.5"); }
     char *getAdditionalDeviceInfoString() APPLE_KEXT_OVERRIDE { return const_cast<char *>("SDHC/SDXC"); }
     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) APPLE_KEXT_OVERRIDE {
         // All successful writes are completed on the card and read back before acknowledgement.
@@ -580,22 +885,76 @@ public:
 OSDefineMetaClassAndStructors(GenesysReadOnlyStorage, IOBlockStorageDevice);
 
 void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
+    using namespace SDIdentification;
+    auto timing = TimingAttempt::BestUHS;
+    while (timing != TimingAttempt::Done) {
+        auto result = identifyCardAtTiming(pci, readOnly, resume, timing);
+        if (timing == TimingAttempt::Conventional) {
+            // PCI/BAR access can lag the power cycle. Retry only checks that
+            // failed before touching the controller.
+            for (unsigned retry = 0; result == AttemptResult::PreflightFailed && retry < 2; ++retry) {
+                IOSleep(100);
+                result = identifyCardAtTiming(pci, readOnly, resume, timing);
+            }
+        }
+        const auto nextTiming = nextTimingAttempt(timing, result);
+        if (nextTiming == TimingAttempt::Done) {
+            if (result == AttemptResult::PreflightFailed && timing == TimingAttempt::Conventional)
+                setProperty("GenesysSDHCUHSFallbackStatus", "ConventionalPreflightFailed");
+            return;
+        }
+        if (result == AttemptResult::PreflightFailed) {
+            if (auto *status = getProperty("GenesysSDHCIdentificationStatus"))
+                setProperty("GenesysSDHCUHSRetryPreflightFailure", status);
+        }
+        timing = nextTiming;
+        setProperty("GenesysSDHCUHSFallbackStatus", timing == TimingAttempt::SDR50 ? "RetrySDR50" : "RetryConventional");
+        // As in the Realtek macOS host stack, leave a power-off interval
+        // before reidentifying the card from the beginning.
+        IOSleep(100);
+    }
+}
+
+SDIdentification::AttemptResult GenesysSDHC::identifyCardAtTiming(IOPCIDevice *pci, bool readOnly, bool resume,
+                                                                   SDIdentification::TimingAttempt timing) {
     using namespace GenesysDiagnostics;
-    setProperty("GenesysSDHCIdentificationStatus", "PreflightFailed");
-    if (!pciMemoryEnabled(pci->configRead16(kIOPCIConfigCommand))) return;
+    using SDIdentification::AttemptResult;
+    using SDIdentification::TimingAttempt;
+    if (__atomic_load_n(&_dmaRecoveryFailed, __ATOMIC_ACQUIRE)) return AttemptResult::Finished;
+    if (resume) {
+        IOLockLock(_readLock);
+        const bool resumePending = _resumePending && !_explicitEject;
+        IOLockUnlock(_readLock);
+        if (!resumePending) return AttemptResult::Finished;
+    }
+    const auto preflightFailed = [this](const char *reason) {
+        setProperty("GenesysSDHCIdentificationStatus", reason);
+        return AttemptResult::PreflightFailed;
+    };
+    const UInt16 command = pci->configRead16(kIOPCIConfigCommand);
+    if (!pciMemoryEnabled(command))
+        return preflightFailed(command == 0xffff ? "PCIConfigUnavailable" : "MemoryDecodeDisabled");
     UInt8 pm = 0;
     if (!pci->findPCICapability(kIOPCIPowerManagementCapability, &pm) ||
-        !validPowerCapabilityOffset(pm) || !pciPowerD0(pci->configRead16(pm + PowerControlStatusOffset))) return;
-    if (!usableMemoryBar(pci->configRead32(kIOPCIConfigBaseAddress0))) return;
+        !validPowerCapabilityOffset(pm)) return preflightFailed("PowerStateUnknown");
+    const UInt16 power = pci->configRead16(pm + PowerControlStatusOffset);
+    if (!pciPowerD0(power))
+        return preflightFailed(power == 0xffff ? "PCIConfigUnavailable" : "ControllerNotInD0");
+    if (!usableMemoryBar(pci->configRead32(kIOPCIConfigBaseAddress0))) return preflightFailed("InvalidBAR0");
     IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
-    if (!map) return;
-    if (!map->getVirtualAddress() || map->getLength() < RequiredBarLength) { map->release(); return; }
+    if (!map) return preflightFailed("BAR0MappingFailed");
+    if (!map->getVirtualAddress() || map->getLength() < RequiredBarLength) {
+        map->release();
+        return preflightFailed("BAR0TooSmallOrUnavailable");
+    }
     IdentificationHost host(reinterpret_cast<volatile void *>(map->getVirtualAddress()));
-    if (!host.present()) {
-        setProperty("GenesysSDHCIdentificationStatus", "NoStableCard");
-        map->release(); return;
+    const auto presentState = host.r32(0x24);
+    if (decodePresence(presentState) != CardPresence::Present) {
+        map->release();
+        return preflightFailed(presentState == 0xffffffffU ? "HostRegistersUnavailable" : "NoStableCard");
     }
     const auto caps = host.r32(0x40);
+    const auto caps2 = host.r32(0x44);
     const auto version = host.r16(0xfe);
     const UInt32 baseHz = ((caps >> 8) & 0xff) * 1000000U;
     const auto divisor = SDIdentification::clockDivider(baseHz, 400000);
@@ -606,22 +965,30 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
     if (caps == 0xffffffff || version == 0xffff || (version & 0xff) < 2 ||
         !(caps & (1U << 24)) || divisor == 0xffff) {
         setProperty("GenesysSDHCIdentificationStatus", "UnsupportedHostState");
-        map->release(); return;
+        map->release(); return AttemptResult::Finished;
     }
     // Own only this controller while identifying; no interrupts are delivered.
     const uint32_t oldStatusEnable = host.r32(0x34), oldSignalEnable = host.r32(0x38);
     host.w32(0x38, 0);
-    host.w32(0x34, readOnly ? 0xffff00fbU : 0xffff0001U);
+    host.w32(0x34, readOnly ? 0xffff10fbU : 0xffff0001U);
     host.w16(0x2c, 0);
     host.w8(0x29, 0);
     IOSleep(20);
+    if (_glSavedValid) {
+        if (!host.restoreGL9750(_glSaved)) {
+            setProperty("GenesysSDHCIdentificationStatus", "VendorRestoreFailed");
+            host.w32(0x34, oldStatusEnable); host.w32(0x38, oldSignalEnable);
+            map->release(); return AttemptResult::Finished;
+        }
+        _glSavedValid = false;
+    }
     // Ejection/reinsertion can leave command/data inhibit bits set. Reset
     // these circuits only, not the entire GL9750 or vendor configuration.
     if (!host.resetLines(6) || (host.r32(0x24) & 3)) {
         setProperty("GenesysSDHCIdentificationStatus", "HostInhibitResetFailed");
         setProperty("GenesysSDHCReinitAfterReset", host.r32(0x24), 32);
         host.w32(0x34, oldStatusEnable); host.w32(0x38, oldSignalEnable);
-        map->release(); return;
+        map->release(); return AttemptResult::Finished;
     }
     setProperty("GenesysSDHCReinitAfterReset", host.r32(0x24), 32);
     host.w8(0x28, 0); // 1-bit, no high-speed or DMA mode.
@@ -633,6 +1000,14 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
     SDIdentification::Response cardCID {};
     bool highCapacity = false;
     bool cardWriteProtected = true;
+    bool conventionalFallback = timing == TimingAttempt::Conventional;
+    const unsigned uhsCeiling = timing == TimingAttempt::BestUHS ? 2 : 1;
+    bool requestUHS = readOnly && _uhsRequested && !conventionalFallback && _deviceID == GenesysDiagnostics::Device &&
+        map->getLength() >= 0x880 && (caps & (1U << 26)) && (caps2 & 3) && caps2 != 0xffffffffU;
+    bool vendorAccess = _deviceID != GenesysDiagnostics::Device;
+    bool uhsAttempted = false, uhsVoltage = false;
+    uint8_t uhsMode = 0;
+    setProperty("GenesysSDHCUHSStatus", requestUHS ? "Negotiating" : _uhsRequested ? "LegacyFallback" : "Disabled");
     host.w8(0x29, 0x0e); // 3.3 V selection, power off.
     host.w8(0x29, 0x0f); // power on.
     IOSleep(20);
@@ -645,6 +1020,22 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
     if (stable) {
         host.w16(0x2c, divisor | 5);
         IOSleep(10); // At least 74 initial clocks.
+        if (_deviceID == GenesysDiagnostics::Device && (_uhsRequested || _highSpeedRequested || _dmaRequested)) {
+            // Before ACMD41/S18R or DMA, validate vendor access while the
+            // controller is still operating at the conventional clock.
+            UInt32 probe[8] = {};
+            vendorAccess = map->getLength() >= 0x880 && host.saveGL9750(probe);
+            setProperty("GenesysSDHCVendorAccessStatus", vendorAccess ? "Verified" : "Unavailable");
+            setProperty("GenesysSDHCVendorPLLBefore", probe[0], 32);
+            setProperty("GenesysSDHCVendorSSCBefore", probe[1], 32);
+            if (!vendorAccess) {
+                requestUHS = false;
+                conventionalFallback = true;
+                setProperty("GenesysSDHCUHSStatus", "VendorAccessUnavailable");
+                setProperty("GenesysSDHCUHSFallbackStatus", "ConventionalPIO");
+                setProperty("GenesysSDHCDMAStatus", "VendorAccessUnavailable");
+            }
+        }
         status = "CMD0Failed";
         if (host.command(0, 0, 0)) {
             status = "CMD8Failed";
@@ -653,13 +1044,19 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                 status = "ACMD41NotReady";
                 uint32_t ocr = 0;
                 for (unsigned attempt = 0; attempt < 30; ++attempt) {
-                    if (!host.command(55, 0, 0x1a) || !host.command(41, 0x40ff8000, 2)) break;
+                    if (!host.command(55, 0, 0x1a) || !host.command(41, 0x40ff8000U | (requestUHS ? (1U << 24) : 0), 2)) break;
                     ocr = host.r32(0x10);
                     if (ocr & 0x80000000U) break;
                     IOSleep(30);
                 }
                 setProperty("GenesysSDHCOCR", ocr, 32);
-                if (ocr & 0x80000000U) {
+                if (requestUHS && !(ocr & 0x80000000U)) uhsAttempted = true;
+                if (requestUHS && (ocr & 0x81000000U) == 0x81000000U) {
+                    uhsAttempted = true;
+                    uhsVoltage = host.switchVoltage18();
+                    setProperty("GenesysSDHCUHSStatus", uhsVoltage ? "Voltage18Verified" : "VoltageSwitchFailed");
+                } else if (requestUHS) setProperty("GenesysSDHCUHSStatus", "CardUnsupported");
+                if ((ocr & 0x80000000U) && (!uhsAttempted || uhsVoltage)) {
                     highCapacity = (ocr & 0x40000000U) != 0;
                     status = "CMD2Failed";
                     if (host.command(2, 0, 9)) {
@@ -695,7 +1092,8 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
         }
     }
     setProperty("GenesysSDHCIdentificationStatus", status);
-    if (readOnly && capacityBytes && highCapacity && cardRCA && capacityBytes / 512 <= 0x100000000ULL) {
+    if (readOnly && capacityBytes && highCapacity && cardRCA && capacityBytes / 512 <= 0x100000000ULL &&
+        (timing != TimingAttempt::SDR50 || uhsVoltage)) {
         setProperty("GenesysSDHCReadOnlyStatus", "SelectionFailed");
         // Clear earlier attach events; subsequent events permanently invalidate media.
         host.w32(0x30, 0xc0);
@@ -705,10 +1103,9 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                 uint8_t first[512], second[512];
                 setProperty("GenesysSDHCReadOnlyStatus", "SectorReadFailed");
                 if (host.readSector(0, first) && host.readSector(0, second) && !memcmp(first, second, 512)) {
-                    int fast = 0;
                     const bool requestedWrite = _allowWrites;
-                    const bool requestedHighSpeed = PE_parse_boot_argn("-genesyshighspeed", &fast, sizeof(fast));
-                    const bool testFast = requestedHighSpeed || requestedWrite || PE_parse_boot_argn("-genesysfast", &fast, sizeof(fast));
+                    const bool requestedHighSpeed = _highSpeedRequested && !conventionalFallback;
+                    const bool testFast = _fastRequested || requestedHighSpeed || uhsVoltage;
                     bool speedVerified = !testFast;
                     uint16_t activeDivisor = divisor;
                     if (testFast) {
@@ -724,8 +1121,7 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                     } else setProperty("GenesysSDHCSpeedStatus", "LegacyClock");
                     // Optional 4-bit SD bus at default-speed signalling. Validate
                     // against the original one-bit reference before publishing.
-                    int wide = 0;
-                    if (speedVerified && PE_parse_boot_argn("-genesys4bit", &wide, sizeof(wide))) {
+                    if (speedVerified && _wideRequested) {
                         setProperty("GenesysSDHCBusWidthStatus", "VerificationFailed");
                         speedVerified = false;
                         if (host.command(55, cardRCA, 0x1a) && (host.r32(0x10) & 0x20) &&
@@ -741,7 +1137,60 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                         }
                     } else setProperty("GenesysSDHCBusWidth", 1, 8);
                     setProperty("GenesysSDHCHighSpeedStatus", "DefaultSpeed");
-                    if (speedVerified && requestedHighSpeed && (caps & (1U << 21)) && baseHz > 25000000) {
+                    if (speedVerified && uhsVoltage) {
+                        uint8_t switchStatus[64] = {};
+                        const char *uhsStage = "CMD6CheckFailed";
+                        if (host.switchFunction(false, switchStatus, 0xf)) {
+                            setProperty("GenesysSDHCUHSCardFunctions", switchStatus[13], 8);
+                            setProperty("GenesysSDHCUHSBusyFunctions", switchStatus[29], 8);
+                            uhsMode = SDIdentification::selectUHSSpeed(caps2, switchStatus, uhsCeiling);
+                            uhsStage = uhsMode ? "CMD6SelectFailed" : "NoSupportedMode";
+                        }
+                        setProperty("GenesysSDHCUHSRequestedMode", uhsMode, 8);
+                        speedVerified = uhsMode && host.switchFunction(true, switchStatus, uhsMode);
+                        if (speedVerified) {
+                            const auto selectedMode = switchStatus[16] & 0xf;
+                            setProperty("GenesysSDHCUHSSelectedMode", selectedMode, 8);
+                            uhsStage = "CardModeMismatch";
+                            speedVerified = selectedMode == uhsMode;
+                        }
+                        if (speedVerified) {
+                            uhsStage = "VendorRegisterReadFailed";
+                            speedVerified = host.saveGL9750(_glSaved);
+                        }
+                        if (speedVerified) {
+                            _glSavedValid = true;
+                            uhsStage = "HostTimingFailed";
+                            bool vendorModified = false;
+                            const auto *clockFailure = host.configureGL9750Clock(uhsMode, vendorModified);
+                            // Do not attempt to restore PLL registers that were never touched.
+                            if (!vendorModified) _glSavedValid = false;
+                            if (clockFailure) {
+                                setProperty("GenesysSDHCUHSClockFailure", clockFailure);
+                                setProperty("GenesysSDHCUHSFailureHostControl", host.r32(0x28) & 0xffU, 8);
+                                setProperty("GenesysSDHCUHSFailureClockControl", host.r32(0x2c) & 0xffffU, 16);
+                                setProperty("GenesysSDHCUHSFailureVendorPLL", host.r32(0x864), 32);
+                                setProperty("GenesysSDHCUHSFailureVendorSSC", host.r32(0x86c), 32);
+                            }
+                            speedVerified = clockFailure == nullptr;
+                            if (speedVerified && (uhsMode == 3 || (caps2 & (1U << 13)))) {
+                                uhsStage = "TuningFailed";
+                                speedVerified = host.tuneGL9750();
+                            }
+                            if (speedVerified) {
+                                uhsStage = "SectorVerificationFailed";
+                                speedVerified = host.readSector(0, second) && !memcmp(first, second, 512) &&
+                                    host.readSector(0, second) && !memcmp(first, second, 512);
+                            }
+                        }
+                        if (!speedVerified) {
+                            setProperty("GenesysSDHCUHSLastFailure", uhsStage);
+                            setProperty("GenesysSDHCUHSFailureInterrupt", host.r32(0x30), 32);
+                            setProperty("GenesysSDHCUHSFailureHostControl2", host.r32(0x3c) >> 16, 16);
+                            IOLog("GenesysSDHC: UHS-I mode %u: %s\n", static_cast<unsigned>(uhsMode), uhsStage);
+                        }
+                        setProperty("GenesysSDHCUHSStatus", speedVerified ? (uhsMode == 3 ? "VerifiedSDR104" : "VerifiedSDR50") : "UHSVerificationFailed");
+                    } else if (speedVerified && requestedHighSpeed && (caps & (1U << 21)) && baseHz > 25000000) {
                         uint8_t switchStatus[64] = {};
                         // Check the SD card's function support at the current safe clock before switching.
                         if (!host.switchFunction(false, switchStatus)) {
@@ -754,18 +1203,21 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                             speedVerified = false;
                             setProperty("GenesysSDHCHighSpeedStatus", "SwitchFailed");
                         } else {
-                            host.w8(0x28, host.r8(0x28) | 4);
                             const auto highDivisor = SDIdentification::clockDivider(baseHz, 50000000);
-                            speedVerified = (host.r8(0x28) & 4) && host.changeClock(highDivisor) &&
+                            // Conventional 50 MHz uses the standard divider, as
+                            // in the previously working 0.7.1 configuration.
+                            host.w8(0x28, host.r8(0x28) | 4);
+                            const bool clockChanged = (host.r8(0x28) & 4) && host.changeClock(highDivisor);
+                            speedVerified = clockChanged &&
                                 host.readSector(0, second) && !memcmp(first, second, 512) &&
                                 host.readSector(0, second) && !memcmp(first, second, 512);
                             if (speedVerified) activeDivisor = highDivisor;
                             setProperty("GenesysSDHCHighSpeedStatus", speedVerified ? "VerifiedHighSpeed" : "VerificationFailed");
                         }
                     } else if (requestedHighSpeed) setProperty("GenesysSDHCHighSpeedStatus", "HostUnsupported");
-                    setProperty("GenesysSDHCClockHz", SDIdentification::clockFrequency(baseHz, activeDivisor), 32);
-                    int multiFlag = 0;
-                    const bool multiRequested = _transferBuffer && _verifyBuffer && PE_parse_boot_argn("-genesysmulti", &multiFlag, sizeof(multiFlag));
+                    setProperty("GenesysSDHCClockHz", speedVerified && uhsMode ? (uhsMode == 3 ? 205000000U : 100000000U) : SDIdentification::clockFrequency(baseHz, activeDivisor), 32);
+                    setProperty("GenesysSDHCSignalVoltageMv", uhsVoltage ? 1800U : 3300U, 32);
+                    const bool multiRequested = _multiRequested && _transferBuffer && _verifyBuffer;
                     bool multiVerified = false;
                     if (speedVerified && multiRequested && capacityBytes >= 1024) {
                         uint8_t expected[1024], measured[1024];
@@ -775,23 +1227,43 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                             !memcmp(expected, measured, sizeof(expected))) {
                             multiVerified = true;
                             setProperty("GenesysSDHCMultiStatus", "Verified");
-                        } else speedVerified = false;
+                        } else {
+                            speedVerified = conventionalFallback && host.resetLines(6) &&
+                                !(host.r32(0x24) & 3) && host.readSector(0, second) && !memcmp(first, second, 512);
+                            if (speedVerified) setProperty("GenesysSDHCMultiStatus", "SingleBlockFallback");
+                        }
                     } else setProperty("GenesysSDHCMultiStatus", "SingleBlock");
                     bool dmaVerified = false;
-                    if (speedVerified && multiVerified && _dmaAddress && (caps & (1U << 22))) {
-                        uint8_t expected[1024], measured[1024];
-                        memcpy(expected, first, 512);
-                        if (host.readSector(1, expected + 512)) {
-                            dmaVerified = transferDMA(pci, reinterpret_cast<volatile void *>(map->getVirtualAddress()),
-                                0, 2, measured, false, cardRCA) && !memcmp(expected, measured, sizeof(expected));
-                            if (!dmaVerified) {
-                                // Do not publish until the PIO path works again after a DMA failure.
-                                speedVerified = !(pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) &&
-                                    host.readSector(0, second) && !memcmp(first, second, 512);
+                    _admaEnabled = false;
+                    if (speedVerified && multiVerified && _dmaAddress && vendorAccess) {
+                        // Try ADMA2 first, then SDMA only after a verified idle PIO path.
+                        for (unsigned attempt = conventionalFallback ? 1 : 0; attempt < 2 && !dmaVerified && speedVerified; ++attempt) {
+                            const bool adma = attempt == 0;
+                            if (adma ? (!_admaBlocks || !(caps & (1U << 19))) : (!_sdmaBlocks || !(caps & (1U << 22)))) continue;
+                            if (_deviceID == GenesysDiagnostics::Device) {
+                                if (map->getLength() < 0x880) break;
+                                if (!_glSavedValid) _glSavedValid = host.saveGL9750(_glSaved);
+                                if (!_glSavedValid || !host.configureGL9750DMA()) break;
                             }
-                        } else speedVerified = false;
-                        setProperty("GenesysSDHCDMAStatus", dmaVerified ? "VerifiedSDMA" : "PIOFallback");
-                    } else if (_dmaBuffer) setProperty("GenesysSDHCDMAStatus", "PIOFallback");
+                            _admaEnabled = adma;
+                            _dmaBlocks = adma ? _admaBlocks : _sdmaBlocks;
+                            const UInt16 testBlocks = adma && _dmaBlocks > 128 && capacityBytes >= 130 * 512 ? 130 : 2;
+                            const size_t length = testBlocks * 512;
+                            if (!host.transferPIO(0, testBlocks, _transferBuffer, false, cardRCA)) { speedVerified = false; break; }
+                            dmaVerified = transferDMA(pci, reinterpret_cast<volatile void *>(map->getVirtualAddress()),
+                                0, testBlocks, _verifyBuffer, false, cardRCA, _transferBuffer) && !memcmp(_transferBuffer, _verifyBuffer, length);
+                            if (!dmaVerified) {
+                                if (adma) _admaBlocks = 0;
+                                speedVerified = !__atomic_load_n(&_dmaRecoveryFailed, __ATOMIC_ACQUIRE) &&
+                                    !(pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) &&
+                                    host.readSector(0, second) && !memcmp(first, second, 512);
+                                _admaEnabled = false;
+                            }
+                        }
+                        if (!__atomic_load_n(&_dmaRecoveryFailed, __ATOMIC_ACQUIRE))
+                            setProperty("GenesysSDHCDMAStatus", dmaVerified ? (_admaEnabled ? "VerifiedADMA2" : "VerifiedSDMA") : "PIOFallback");
+                        if (dmaVerified) setProperty("GenesysSDHCDMAMaxBlocks", _dmaBlocks, 16);
+                    } else if (_dmaBuffer && vendorAccess) setProperty("GenesysSDHCDMAStatus", "PIOFallback");
                     if (!speedVerified) {
                         setProperty("GenesysSDHCReadOnlyStatus", "FastClockVerificationFailed");
                     } else {
@@ -807,13 +1279,17 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                                 if (_readMap) _readMap->release();
                                 _readMap = map; _readPCI = pci; _cardRCA = cardRCA;
                                 _dmaEnabled = dmaVerified;
+                                _uhsActive = uhsMode != 0; _uhsMode = uhsMode;
+                                _retuneDeadline = IdentificationHost::deadlineMS(8000);
                                 _resumePending = false;
                                 IOLockWakeup(_readLock, &_resumePending, false);
                                 setProperty("GenesysSDHCReadOnlyStatus", "StoragePublished");
+                                if (conventionalFallback || timing != TimingAttempt::BestUHS)
+                                    setProperty("GenesysSDHCUHSFallbackStatus", uhsMode ? "VerifiedSDR50" : dmaVerified ? "VerifiedSDMA" : "VerifiedPIO");
                                 setProperty("GenesysSDHCLifecycleStatus", "WakeMediaRestored");
                                 setProperty("GenesysSDHCWakeStatus", "Restored");
                                 IOLockUnlock(_readLock);
-                                return;
+                                return AttemptResult::Finished;
                             }
                             _resumePending = false; _mediaValid = false;
                             IOLockWakeup(_readLock, &_resumePending, false);
@@ -831,6 +1307,8 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                         _cardRCA = cardRCA;
                         _multiEnabled = multiVerified;
                         _dmaEnabled = dmaVerified;
+                        _uhsActive = uhsMode != 0; _uhsMode = uhsMode;
+                        _retuneDeadline = IdentificationHost::deadlineMS(8000);
                         _maxBlocks = dmaVerified ? _dmaBlocks : multiVerified ? SDIdentification::MaxPIOBlocks : 32;
                         setProperty("GenesysSDHCMaxTransferBlocks", _maxBlocks, 64);
                         _writeEnabled = writable;
@@ -842,11 +1320,13 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
                                 if (child->start(this)) {
                                     _storage = child;
                                     setProperty("GenesysSDHCReadOnlyStatus", "StoragePublished");
+                                    if (conventionalFallback || timing != TimingAttempt::BestUHS)
+                                        setProperty("GenesysSDHCUHSFallbackStatus", uhsMode ? "VerifiedSDR50" : dmaVerified ? "VerifiedSDMA" : "VerifiedPIO");
                                     setProperty("GenesysSDHCLastCommand", host.lastCommand, 8);
                                     setProperty("GenesysSDHCLastInterrupt", host.lastInterrupt, 32);
                                     setProperty("GenesysSDHCSectorZeroVerified", true);
                                     child->registerService();
-                                    return; // Keep power, map and lock for read-only I/O.
+                                    return AttemptResult::Finished; // Keep power and mapping for media I/O.
                                 }
                                 child->detach(this);
                             }
@@ -865,14 +1345,26 @@ void GenesysSDHC::identifyCard(IOPCIDevice *pci, bool readOnly, bool resume) {
     setProperty("GenesysSDHCLastCommand", host.lastCommand, 8);
     setProperty("GenesysSDHCLastInterrupt", host.lastInterrupt, 32);
     // Always stop clocks and card power, even on a failed command. No disk exposed.
-    host.resetLines(6);
+    const bool linesIdle = host.resetLines(6) && !(host.r32(0x24) & 3);
     host.w16(0x2c, 0);
     host.w8(0x29, 0);
+    host.w16(0x3e, 0);
+    if (_glSavedValid && host.restoreGL9750(_glSaved)) _glSavedValid = false;
+    const bool failedUHS = uhsAttempted || timing == TimingAttempt::SDR50;
+    if (failedUHS && (!linesIdle || _glSavedValid))
+        setProperty("GenesysSDHCUHSFallbackStatus", linesIdle ? "VendorRestoreFailed" : "HostResetFailed");
     host.w32(0x30, 0xffff0001U);
     host.w32(0x34, oldStatusEnable);
     host.w32(0x38, oldSignalEnable);
     map->release();
     IOLog("GenesysSDHC: identification %s\n", status);
+    // Timing or voltage failure requires a complete power cycle before trying
+    // another mode. Never reuse a changed/ejected card's mounted generation.
+    if (failedUHS && linesIdle && !_glSavedValid &&
+        !__atomic_load_n(&_dmaRecoveryFailed, __ATOMIC_ACQUIRE)) {
+        return uhsVoltage && uhsMode == 3 ? AttemptResult::RetrySDR50 : AttemptResult::RetryConventional;
+    }
+    return AttemptResult::Finished;
 }
 
 static bool pciReady(IOPCIDevice *pci) {
@@ -880,6 +1372,19 @@ static bool pciReady(IOPCIDevice *pci) {
     UInt8 pm = 0;
     return pci->findPCICapability(kIOPCIPowerManagementCapability, &pm) &&
         GenesysDiagnostics::validPowerCapabilityOffset(pm) && GenesysDiagnostics::pciPowerD0(pci->configRead16(pm + 4));
+}
+
+bool GenesysSDHC::retuneIfNeeded() {
+    if (!_uhsActive || !_readMap || !pciReady(_readPCI)) return !_uhsActive;
+    IdentificationHost host(reinterpret_cast<volatile void *>(_readMap->getVirtualAddress()));
+    if (_uhsMode != 3 && !(host.r32(0x44) & (1U << 13))) return true;
+    if (mach_absolute_time() < _retuneDeadline && !(host.r32(0x30) & 0x1000)) return true;
+    // Serialize tuning with all I/O. Never retune during an active write.
+    uint8_t first[512], second[512];
+    const bool ok = host.tuneGL9750() && host.readSector(0, first) && host.readSector(0, second) && !memcmp(first, second, 512);
+    setProperty("GenesysSDHCRetuneStatus", ok ? "Verified" : "Failed");
+    _retuneDeadline = IdentificationHost::deadlineMS(8000);
+    return ok;
 }
 
 bool GenesysSDHC::waitForResume() {
@@ -916,6 +1421,7 @@ IOReturn GenesysSDHC::readBlocks(IOMemoryDescriptor *buffer, UInt64 block, UInt6
         IOLockUnlock(_readLock); buffer->complete(kIODirectionIn); return kIOReturnNotReady;
     }
     if (_mediaValid && pciReady(_readPCI)) {
+        if (!retuneIfNeeded()) { _mediaValid = false; IOLockUnlock(_readLock); buffer->complete(kIODirectionIn); return kIOReturnIOError; }
         IdentificationHost h(reinterpret_cast<volatile void *>(_readMap->getVirtualAddress()));
         if (_dmaEnabled || (_multiEnabled && count > 1)) {
             const size_t n = static_cast<size_t>(count * 512);
@@ -926,14 +1432,35 @@ IOReturn GenesysSDHC::readBlocks(IOMemoryDescriptor *buffer, UInt64 block, UInt6
                     static_cast<uint32_t>(block), static_cast<uint16_t>(count), data, false, _cardRCA) :
                     h.transferPIO(static_cast<uint32_t>(block), static_cast<uint16_t>(count), data, false, _cardRCA);
                 if (!ok && _dmaEnabled) {
-                    _dmaEnabled = false; _dmaAddress = 0;
+                    const bool wasADMA = _admaEnabled;
+                    _admaEnabled = false;
+                    if (wasADMA) _admaBlocks = 0;
                     // Only retry reads after the controller is idle and bus mastering is off.
-                    if (pciReady(_readPCI) && !(_readPCI->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) &&
+                    if (!__atomic_load_n(&_dmaRecoveryFailed, __ATOMIC_ACQUIRE) &&
+                        pciReady(_readPCI) && !(_readPCI->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) &&
                         h.unchanged() && h.command(13, _cardRCA, 0x1a) && (h.r32(0x10) & 0xffffe108U) == 0x100 &&
                         ((h.r32(0x10) >> 9) & 0xf) == 4) {
-                        ok = h.transferPIO(static_cast<uint32_t>(block), static_cast<uint16_t>(count), data, false, _cardRCA);
+                        if (wasADMA && _sdmaBlocks && (h.r32(0x40) & (1U << 22))) {
+                            _dmaBlocks = _sdmaBlocks;
+                            ok = transferDMA(_readPCI, reinterpret_cast<volatile void *>(_readMap->getVirtualAddress()),
+                                static_cast<uint32_t>(block), static_cast<uint16_t>(count), data, false, _cardRCA);
+                            if (ok) setProperty("GenesysSDHCDMAStatus", "SDMAFallback");
+                        }
+                        if (!ok && !__atomic_load_n(&_dmaRecoveryFailed, __ATOMIC_ACQUIRE) &&
+                            pciReady(_readPCI) && !(_readPCI->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) &&
+                            h.unchanged() && h.command(13, _cardRCA, 0x1a) && (h.r32(0x10) & 0xffffe108U) == 0x100 &&
+                            ((h.r32(0x10) >> 9) & 0xf) == 4) {
+                            _dmaEnabled = false;
+                            ok = h.transferPIO(static_cast<uint32_t>(block), static_cast<uint16_t>(count), data, false, _cardRCA);
+                            if (ok) setProperty("GenesysSDHCDMAStatus", "PIOFallback");
+                        }
                     }
-                    setProperty("GenesysSDHCDMAStatus", ok ? "PIOFallback" : "TransferFailed");
+                    if (!ok) {
+                        _dmaEnabled = false;
+                        _dmaAddress = 0;
+                        if (!__atomic_load_n(&_dmaRecoveryFailed, __ATOMIC_ACQUIRE))
+                            setProperty("GenesysSDHCDMAStatus", "TransferFailed");
+                    }
                 }
                 if (!ok) {
                     _mediaValid = false; result = kIOReturnIOError;
@@ -983,6 +1510,7 @@ IOReturn GenesysSDHC::writeBlocks(IOMemoryDescriptor *buffer, UInt64 block, UInt
         IOLockUnlock(_readLock); buffer->complete(kIODirectionOut); return kIOReturnNotWritable;
     }
     if (_mediaValid && _writeEnabled && pciReady(_readPCI)) {
+        if (!retuneIfNeeded()) { _mediaValid = false; IOLockUnlock(_readLock); buffer->complete(kIODirectionOut); return kIOReturnIOError; }
         IdentificationHost h(reinterpret_cast<volatile void *>(_readMap->getVirtualAddress()));
         if (_dmaEnabled || (_multiEnabled && count > 1)) {
             const size_t n = static_cast<size_t>(count * 512);
@@ -998,7 +1526,13 @@ IOReturn GenesysSDHC::writeBlocks(IOMemoryDescriptor *buffer, UInt64 block, UInt
                             static_cast<uint32_t>(block), static_cast<uint16_t>(count), verify, false, _cardRCA, data) :
                             h.transferPIO(static_cast<uint32_t>(block), static_cast<uint16_t>(count), verify, false, _cardRCA)) ||
                          memcmp(data, verify, n)) {
-                    if (_dmaEnabled) { _dmaEnabled = false; _dmaAddress = 0; setProperty("GenesysSDHCDMAStatus", "TransferFailed"); }
+                    if (_dmaEnabled) {
+                        _dmaEnabled = false;
+                        _admaEnabled = false;
+                        _dmaAddress = 0;
+                        if (!__atomic_load_n(&_dmaRecoveryFailed, __ATOMIC_ACQUIRE))
+                            setProperty("GenesysSDHCDMAStatus", "TransferFailed");
+                    }
                     _mediaValid = false; result = kIOReturnIOError;
                 }
                 else { actual = n; result = kIOReturnSuccess; }
@@ -1035,8 +1569,20 @@ void GenesysSDHC::ejectReadOnlyMedia(UInt64 generation) {
     if (!suspended && pciReady(_readPCI)) {
         IdentificationHost h(reinterpret_cast<volatile void *>(_readMap->getVirtualAddress()));
         h.w16(0x2c, 0); h.w8(0x29, 0);
+        h.w16(0x3e, 0);
+        if (_glSavedValid && h.restoreGL9750(_glSaved)) _glSavedValid = false;
     }
     IOLockUnlock(_readLock);
+}
+
+void GenesysSDHC::systemWillShutdown(IOOptionBits specifier) {
+    if (_lifecycleLock) {
+        IOLockLock(_lifecycleLock);
+        _shuttingDown = true;
+        shutdownReadOnly();
+        IOLockUnlock(_lifecycleLock);
+    }
+    super::systemWillShutdown(specifier);
 }
 
 void GenesysSDHC::shutdownReadOnly() {
@@ -1050,6 +1596,8 @@ void GenesysSDHC::shutdownReadOnly() {
         IdentificationHost h(reinterpret_cast<volatile void *>(_readMap->getVirtualAddress()));
         if (_dmaAddress || _dmaCommand) _readPCI->setBusMasterEnable(false);
         h.w16(0x2c, 0); h.w8(0x29, 0);
+        h.w16(0x3e, 0);
+        if (_glSavedValid && h.restoreGL9750(_glSaved)) _glSavedValid = false;
         h.resetLines(6);
         h.w32(0x34, _savedStatusEnable); h.w32(0x38, _savedSignalEnable);
     }
@@ -1057,6 +1605,8 @@ void GenesysSDHC::shutdownReadOnly() {
     _readMap = nullptr; _readPCI = nullptr;
     _blocks = 0; _writeEnabled = false;
     _dmaEnabled = false;
+    _admaEnabled = false;
+    _uhsActive = false; _uhsMode = 0;
     setProperty("GenesysSDHCWriteEnabled", false);
     setProperty("GenesysSDHCReadOnlyStatus", "MediaUnavailable");
     removeProperty("GenesysSDHCCardCapacityBytes");
@@ -1089,7 +1639,7 @@ GenesysDiagnostics::CardPresence GenesysSDHC::physicalCardPresence() {
 void GenesysSDHC::pollMedia() {
     using GenesysDiagnostics::CardPresence;
     IOLockLock(_lifecycleLock);
-    if (_sleeping) { IOLockUnlock(_lifecycleLock); return; }
+    if (_sleeping || _shuttingDown) { IOLockUnlock(_lifecycleLock); return; }
     const auto presence = physicalCardPresence();
     IOLockLock(_readLock);
     const bool resume = _resumePending;
@@ -1143,6 +1693,10 @@ void GenesysSDHC::pollMedia() {
 IOReturn GenesysSDHC::setPowerState(unsigned long state, IOService *) {
     if (!_readLock || !_lifecycleLock) return kIOPMAckImplied;
     IOLockLock(_lifecycleLock);
+    if (_shuttingDown) {
+        IOLockUnlock(_lifecycleLock);
+        return kIOPMAckImplied;
+    }
     IOLockLock(_readLock);
     if (state == 0) {
         _sleeping = true; _resumePending = _mediaValid && !_explicitEject;
@@ -1151,6 +1705,8 @@ IOReturn GenesysSDHC::setPowerState(unsigned long state, IOService *) {
             IdentificationHost h(reinterpret_cast<volatile void *>(_readMap->getVirtualAddress()));
             if (_dmaAddress || _dmaCommand) _readPCI->setBusMasterEnable(false);
             h.w16(0x2c, 0); h.w8(0x29, 0);
+            h.w16(0x3e, 0);
+            if (_glSavedValid && h.restoreGL9750(_glSaved)) _glSavedValid = false;
         }
         setProperty("GenesysSDHCLifecycleStatus", "Sleeping");
         setProperty("GenesysSDHCWakeStatus", "Sleeping");

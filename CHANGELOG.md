@@ -2,12 +2,49 @@
 
 Notable project changes are recorded here. Detailed development notes and hardware testing logs remain in the local project journal outside the Git repository.
 
+## 0.8.5 — GL9750 vendor-access validation and safe fallback
+
+- Verify the vendor register bank and write gate at the conventional clock before negotiating UHS-I or enabling DMA; fall back to 25 MHz PIO if access is unavailable.
+- Keep the internal register clock enabled during vendor clock programming and register restoration, with SD card output disabled. Verify register readback before proceeding.
+- Use standard SDHCI clock selection for conventional 50 MHz operation. Do not attempt to restore vendor PLL state when no PLL write occurred.
+- Verified GL9750 on ThinkPad T14 Gen 2i: SDR104 at 205 MHz, 1.8 V, ADMA2 with up to 1 MiB transfers, file I/O, retuning and mounted-media sleep/wake recovery. Extended stability testing continues.
+
+## 0.8.4 — GL9750 UHS-I clock and recovery
+
+- Follow the Linux GL9750 PLL and spread-spectrum settings, including the SDHCI v4 clock-enable sequence and v4 SDMA register selection.
+- Record the failing clock step and register readbacks. A failed SDR50 preflight can proceed to a bounded 3.3 V, 25 MHz retry using verified SDMA or PIO.
+
+## 0.8.3 — Controller shutdown and clock sequencing
+
+- Quiesce the controller on restart and power-off through IOKit's shutdown callback. Block media polling and wake recovery from reinitializing it after shutdown begins.
+- Stop the SD clock before changing the GL9750 PLL and verify that saved PLL tuning bits are restored during cleanup.
+
+## 0.8.2 — UHS-I diagnostics
+
+- Report the UHS-I failure stage, CMD6 mode information, host status, and fallback decision through IORegistry.
+- Disable the GL9750 PLL and spread-spectrum clock before reprogramming the timing, following the Linux driver’s sequencing. Use the GL9750-specific 50 MHz PLL setting for conventional high-speed operation.
+- Probe CMD6 capabilities without requesting a speed function. Require a successful host reset and confirmed idle lines before retrying at a lower speed.
+- After a failed UHS-I attempt, retry at 3.3 V with conventional timing. Use SDMA if enabled and verified, or publish through verified PIO.
+
+## 0.8.1 — GL9750 DMA stability
+
+- Default to PIO and make DMA opt-in.
+- Apply and verify the GL9750 corruption workaround before SDMA as well as ADMA2.
+- Block I/O retries and card reinitialization after an unconfirmed DMA reset.
+
+## 0.8.0 — UHS-I and ADMA2
+
+- Add experimental GL9750 UHS-I SDR104 and SDR50 negotiation, 1.8 V signalling, controller-specific clock setup, bounded tuning and retuning, and power-cycle fallback. DDR50 is excluded due to the GL9750's documented quirk.
+- Add experimental ADMA2 with mapped descriptors and up to 1 MiB transfers; retain SDMA and PIO fallback, bounded transfer completion and read-back verification.
+- Enable conventional read/write storage and lifecycle handling by default on tested controllers. Simplify release boot arguments to `-gexperimental`, `-greadonly`, and `-guntested`; retain granular controls in DEBUG builds.
+- Hardware validation of the new modes is pending.
+
 ## 0.7.1 — Transfer performance
 
 - Increase SDMA requests to up to 256 KiB, subject to the mapped buffer and boundary limits, with smaller PIO fallback chunks.
 - Replace PIO verification of DMA writes with a separate DMA read-back and byte comparison; retain PIO verification when DMA is unavailable.
 - Add opt-in SD high-speed mode up to 50 MHz, with card capability checks and reference-sector verification. Reduce short DMA polling delays.
-- Retain the 0.7.0 sleep/wake design. New performance improvements await hardware verification.
+- Retain the 0.7.0 sleep/wake design. The 50 MHz mode and SDMA were subsequently verified; graphics instability was reported with DMA enabled.
 
 ## 0.7.0 — Sleep/wake recovery and experimental DMA
 
